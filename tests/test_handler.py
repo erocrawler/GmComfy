@@ -933,3 +933,219 @@ class TestMemoryMonitor(unittest.TestCase):
         with patch.object(handler, "_comfyui_pids", return_value=[]):
             result = handler._kill_comfyui(" (test)")
         self.assertFalse(result)
+
+
+class TestHandlerHighPriorityFixes(unittest.TestCase):
+    """Tests for webhook redaction, async thread registration, 4xx fail-fast, and WS loop guards."""
+
+    def setUp(self):
+        with handler._active_webhook_lock:
+            handler._active_webhook_threads.clear()
+
+    def tearDown(self):
+        handler.wait_for_pending_webhooks(timeout_s=2)
+        with handler._active_webhook_lock:
+            handler._active_webhook_threads.clear()
+
+    @staticmethod
+    def _signed_url():
+        return "https://app.test/api/i2v-webhook/v1?t=1700000000&sig=supersecretsig123"
+
+    @staticmethod
+    def _make_ws(messages):
+        ws = MagicMock()
+        ws.connected = True
+        seq = list(messages)
+
+        def _recv():
+            if not seq:
+                raise RuntimeError("Unexpected extra ws.recv() call")
+            nxt = seq.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return json.dumps(nxt) if isinstance(nxt, dict) else nxt
+
+        ws.recv.side_effect = _recv
+        return ws
+
+    def _run_job(self, ws_messages, callback_url=None, history=None, output_files=None):
+        ws = self._make_ws(ws_messages)
+        if history is None:
+            history = {"p1": {"outputs": {"9": {"images": [{"filename": "out.mp4"}]}}}}
+        if output_files is None:
+            output_files = [{"filename": "out.mp4", "type": "s3_url", "data": "https://s3.test/out.mp4"}]
+        job_input = {"workflow": {"1": {"class_type": "SaveVideo"}}}
+        if callback_url:
+            job_input["callback_url"] = callback_url
+        with patch.object(handler, "check_server", return_value=True), \
+             patch.object(handler, "_maybe_free_comfyui_memory"), \
+             patch.object(handler.websocket, "WebSocket", return_value=ws), \
+             patch.object(handler, "queue_workflow", return_value={"prompt_id": "p1"}), \
+             patch.object(handler, "get_history", return_value=history), \
+             patch.object(handler, "process_output_files", return_value=(output_files, [])):
+            return handler.handler({"id": "job-1", "input": job_input})
+
+    def test_redact_url_strips_query_and_fragment(self):
+        self.assertEqual(
+            handler._redact_url("https://app.test/api/i2v-webhook/v1?t=123&sig=abc#frag"),
+            "https://app.test/api/i2v-webhook/v1",
+        )
+        self.assertEqual(
+            handler._redact_url("https://app.test/api/i2v-webhook/v1"),
+            "https://app.test/api/i2v-webhook/v1",
+        )
+
+    def test_webhook_logs_redact_signed_query_params(self):
+        import io
+        from contextlib import redirect_stdout
+
+        signed = self._signed_url()
+        progress_resp = MagicMock(status_code=500, text="err")
+        err = requests.exceptions.ConnectionError(f"Failed posting to {signed}")
+        buf = io.StringIO()
+        with patch.dict(os.environ, {"I2V_WEBHOOK_RETRIES": "1"}), \
+             patch("handler.time.time", side_effect=[1000.0 + i * 5 for i in range(20)]), \
+             patch("handler.requests.post", side_effect=[progress_resp, progress_resp, err]) as mock_post, \
+             redirect_stdout(buf):
+            res = self._run_job(
+                [
+                    {"type": "executing", "data": {"node": "1", "prompt_id": "p1"}},
+                    {"type": "executing", "data": {"node": None, "prompt_id": "p1"}},
+                ],
+                callback_url=signed,
+            )
+            handler.wait_for_pending_webhooks(timeout_s=5)
+
+        self.assertIn("files", res)
+        # Actual requests still receive the full signed URL (progress + final webhook)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+        for c in mock_post.call_args_list:
+            self.assertEqual(c.args[0], signed)
+        # Logs must contain the base path without the HMAC query token
+        logs = buf.getvalue()
+        self.assertIn("https://app.test/api/i2v-webhook/v1", logs)
+        self.assertNotIn("supersecretsig123", logs)
+        self.assertNotIn("t=1700000000", logs)
+
+    def test_async_webhook_registered_before_thread_start(self):
+        seen_registered_before_start = []
+        orig_start = threading.Thread.start
+
+        def tracked_start(thread_self):
+            with handler._active_webhook_lock:
+                seen_registered_before_start.append(thread_self in handler._active_webhook_threads)
+            return orig_start(thread_self)
+
+        with patch("handler.requests.post", return_value=MagicMock(status_code=200)), \
+             patch.object(threading.Thread, "start", tracked_start):
+            res = self._run_job(
+                [{"type": "executing", "data": {"node": None, "prompt_id": "p1"}}],
+                callback_url=self._signed_url(),
+            )
+            drained = handler.wait_for_pending_webhooks(timeout_s=5)
+
+        self.assertIn("files", res)
+        self.assertEqual(seen_registered_before_start, [True])
+        self.assertTrue(drained)
+        with handler._active_webhook_lock:
+            self.assertEqual(handler._active_webhook_threads, [])
+
+    def test_webhook_permanent_4xx_fails_fast_while_429_and_5xx_retry(self):
+        signed = self._signed_url()
+        # 403 Forbidden is non-retryable -> 1 attempt, 0 sleeps
+        with patch.dict(os.environ, {"I2V_WEBHOOK_RETRIES": "4"}), \
+             patch("handler.requests.post", return_value=MagicMock(status_code=403, text="bad sig")) as mock_post, \
+             patch("handler.time.sleep") as mock_sleep, \
+             patch.object(handler, "check_server", return_value=False):
+            res = handler.handler({"id": "job-403", "input": {"workflow": {"1": {}}, "callback_url": signed}})
+        self.assertIn("error", res)
+        self.assertEqual(mock_post.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        # 429 + 500 still retry until 200
+        with patch.dict(os.environ, {"I2V_WEBHOOK_RETRIES": "3", "I2V_WEBHOOK_BACKOFF_S": "0.01"}), \
+             patch(
+                 "handler.requests.post",
+                 side_effect=[
+                     MagicMock(status_code=429, text="slow down"),
+                     MagicMock(status_code=500, text="server err"),
+                     MagicMock(status_code=200),
+                 ],
+             ) as mock_post, \
+             patch("handler.time.sleep") as mock_sleep, \
+             patch.object(handler, "check_server", return_value=False):
+            handler.handler({"id": "job-retry", "input": {"workflow": {"1": {}}, "callback_url": signed}})
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+
+    def test_ws_reconnect_checks_history_when_finished_during_disconnect(self):
+        reconn_ws = self._make_ws([])  # Must not call recv() again if history already completed
+        ws_err = handler.websocket.WebSocketConnectionClosedException("dropped")
+        with patch.object(handler, "_attempt_websocket_reconnect", return_value=reconn_ws) as mock_reconn:
+            res = self._run_job(
+                [ws_err],
+                history={"p1": {"outputs": {"9": {"images": [{"filename": "out.mp4"}]}}}},
+            )
+        mock_reconn.assert_called_once()
+        reconn_ws.recv.assert_not_called()
+        self.assertEqual(res["files"][0]["data"], "https://s3.test/out.mp4")
+
+    def test_ws_execution_interrupted_returns_error_and_stops(self):
+        with patch("handler.requests.post", return_value=MagicMock(status_code=200)) as mock_post:
+            res = self._run_job(
+                [
+                    {
+                        "type": "execution_interrupted",
+                        "data": {"prompt_id": "p1", "node_id": "9", "node_type": "SaveVideo"},
+                    }
+                ],
+                callback_url=self._signed_url(),
+                history={"p1": {"outputs": {}}},
+                output_files=[],
+            )
+        self.assertIn("error", res)
+        self.assertTrue(any("interrupted" in d.lower() for d in res.get("details", [])))
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(mock_post.call_args.kwargs["json"]["status"], "failed")
+
+    def test_ws_ignores_other_prompt_id_events(self):
+        with patch("handler.requests.post", return_value=MagicMock(status_code=200)) as mock_post:
+            res = self._run_job(
+                [
+                    {"type": "executing", "data": {"node": "other-node", "prompt_id": "other-prompt"}},
+                    {"type": "progress", "data": {"node": "other-node", "value": 5, "max": 10, "prompt_id": "other-prompt"}},
+                    {"type": "executing", "data": {"node": None, "prompt_id": "other-prompt"}},
+                    {"type": "executing", "data": {"node": None, "prompt_id": "p1"}},
+                ],
+                callback_url=self._signed_url(),
+            )
+            handler.wait_for_pending_webhooks(timeout_s=5)
+        self.assertIn("files", res)
+        # Only the completion webhook should have been sent (no progress webhooks from other-prompt)
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(mock_post.call_args.kwargs["json"]["status"], "completed")
+
+    def test_ws_execution_timeout_aborts_and_notifies_failure(self):
+        ws = MagicMock()
+        ws.connected = True
+        ws.recv.side_effect = handler.websocket.WebSocketTimeoutException("timed out")
+        orig_timeout = handler.COMFY_EXECUTION_TIMEOUT_S
+        try:
+            handler.COMFY_EXECUTION_TIMEOUT_S = 0.01
+            with patch.object(handler, "check_server", return_value=True), \
+                 patch.object(handler, "_maybe_free_comfyui_memory"), \
+                 patch.object(handler.websocket, "WebSocket", return_value=ws), \
+                 patch.object(handler, "queue_workflow", return_value={"prompt_id": "p1"}), \
+                 patch("handler.time.monotonic", side_effect=[0.0, 0.0, 0.02]), \
+                 patch("handler.requests.post", return_value=MagicMock(status_code=200)) as mock_post:
+                res = handler.handler({
+                    "id": "job-timeout",
+                    "input": {"workflow": {"1": {}}, "callback_url": self._signed_url()},
+                })
+        finally:
+            handler.COMFY_EXECUTION_TIMEOUT_S = orig_timeout
+
+        self.assertIn("error", res)
+        self.assertIn("timed out", res["error"].lower())
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.kwargs["json"]["status"], "failed")

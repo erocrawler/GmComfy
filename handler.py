@@ -30,6 +30,8 @@ COMFY_API_AVAILABLE_MAX_RETRIES = 500
 # If the respective env-vars are not supplied we fall back to sensible defaults ("5" and "3").
 WEBSOCKET_RECONNECT_ATTEMPTS = int(os.environ.get("WEBSOCKET_RECONNECT_ATTEMPTS", 5))
 WEBSOCKET_RECONNECT_DELAY_S = int(os.environ.get("WEBSOCKET_RECONNECT_DELAY_S", 3))
+# Overall execution timeout while waiting on the ComfyUI WebSocket (seconds; <= 0 disables)
+COMFY_EXECUTION_TIMEOUT_S = float(os.environ.get("COMFY_EXECUTION_TIMEOUT_S", 1800))
 
 # Extra verbose websocket trace logs (set WEBSOCKET_TRACE=true to enable)
 if os.environ.get("WEBSOCKET_TRACE", "false").lower() == "true":
@@ -993,6 +995,19 @@ def upload_output_files(job_id, file_path):
     return url
 
 
+def _redact_url(url: str) -> str:
+    """Strip query string and fragment so signed webhook tokens are never logged."""
+    if not isinstance(url, str):
+        return str(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if not parts.query and not parts.fragment:
+            return url
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    except Exception:
+        return url.split("?", 1)[0].split("#", 1)[0]
+
+
 def wait_for_pending_webhooks(timeout_s: float | None = None) -> bool:
     """Block until all in-flight webhook delivery threads have finished.
 
@@ -1070,7 +1085,9 @@ def handler(job):
         """
         if not url:
             return False
-        
+
+        safe_url = _redact_url(url)
+        redact_err = lambda err: str(err).replace(url, safe_url)
         headers = {"Content-Type": "application/json"}
 
         payload = {"id": job_id}
@@ -1099,15 +1116,15 @@ def handler(job):
                 if 200 <= resp.status_code < 300:
                     return True
                 else:
-                    print(f"worker-comfyui - Progress webhook {url} responded with status {resp.status_code}.")
+                    print(f"worker-comfyui - Progress webhook {safe_url} responded with status {resp.status_code}.")
                     return False
             except Exception as e:
-                print(f"worker-comfyui - Error sending progress webhook {url}: {e}")
+                print(f"worker-comfyui - Error sending progress webhook {safe_url}: {redact_err(e)}")
                 return False
 
         # Final status/error notifications use enhanced retry logic with exponential backoff + jitter
         def _retry_webhook():
-            print(f"worker-comfyui - Sending webhook notification to {url}.")
+            print(f"worker-comfyui - Sending webhook notification to {safe_url}.")
             retries = int(os.environ.get("I2V_WEBHOOK_RETRIES", 5))
             base_backoff = float(os.environ.get("I2V_WEBHOOK_BACKOFF_S", 2.0))
             max_backoff = float(os.environ.get("I2V_WEBHOOK_MAX_BACKOFF_S", 60.0))
@@ -1115,21 +1132,23 @@ def handler(job):
 
             for attempt in range(1, retries + 1):
                 try:
-                    print(f"worker-comfyui - Sending webhook notification to {url} (attempt {attempt}/{retries})")
+                    print(f"worker-comfyui - Sending webhook notification to {safe_url} (attempt {attempt}/{retries})")
                     resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
                     if 200 <= resp.status_code < 300:
                         print(f"worker-comfyui - Webhook delivered successfully (status {resp.status_code}).")
                         return True
-                    else:
-                        print(f"worker-comfyui - Webhook responded with status {resp.status_code}: {resp.text}")
+                    if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                        print(f"worker-comfyui - Webhook permanently rejected with status {resp.status_code}: {resp.text}")
+                        return False
+                    print(f"worker-comfyui - Webhook responded with status {resp.status_code}: {resp.text}")
                 except requests.exceptions.Timeout as e:
-                    print(f"worker-comfyui - Webhook timeout (attempt {attempt}): {e}")
+                    print(f"worker-comfyui - Webhook timeout (attempt {attempt}): {redact_err(e)}")
                 except requests.exceptions.ConnectionError as e:
-                    print(f"worker-comfyui - Webhook connection error (attempt {attempt}): {e}")
+                    print(f"worker-comfyui - Webhook connection error (attempt {attempt}): {redact_err(e)}")
                 except requests.exceptions.RequestException as e:
-                    print(f"worker-comfyui - Webhook request error (attempt {attempt}): {e}")
+                    print(f"worker-comfyui - Webhook request error (attempt {attempt}): {redact_err(e)}")
                 except Exception as e:
-                    print(f"worker-comfyui - Unexpected error sending webhook (attempt {attempt}): {e}")
+                    print(f"worker-comfyui - Unexpected error sending webhook (attempt {attempt}): {redact_err(e)}")
 
                 if attempt < retries:
                     # Exponential backoff with jitter: base_backoff * 2^(attempt-1) + random jitter
@@ -1161,9 +1180,9 @@ def handler(job):
                 name=f"webhook-{job_id[:8]}",
                 daemon=True  # Daemon thread won't prevent process exit
             )
-            thread.start()
             with _active_webhook_lock:
                 _active_webhook_threads.append(thread)
+            thread.start()
             print(f"worker-comfyui - Webhook notification started in background thread.")
             return True  # Return immediately, don't wait for thread
         else:
@@ -1322,7 +1341,13 @@ def handler(job):
                 except Exception as e:
                     print(f"worker-comfyui - Error sending progress webhook: {e}")
         
+        execution_start = time.monotonic()
+
         while True:
+            if COMFY_EXECUTION_TIMEOUT_S > 0 and (time.monotonic() - execution_start) >= COMFY_EXECUTION_TIMEOUT_S:
+                raise TimeoutError(
+                    f"ComfyUI execution timed out after {COMFY_EXECUTION_TIMEOUT_S:.0f}s for prompt {prompt_id}"
+                )
             try:
                 # Check if we should report progress based on time (for nodes that don't emit progress events)
                 current_time = time.time()
@@ -1338,9 +1363,12 @@ def handler(job):
                     elif message.get("type") == "executing":
                         # Track node execution for overall progress
                         data = message.get("data", {})
+                        msg_prompt_id = data.get("prompt_id")
+                        if msg_prompt_id is not None and msg_prompt_id != prompt_id:
+                            continue
                         node_id = data.get("node")
                         
-                        if node_id is None and data.get("prompt_id") == prompt_id:
+                        if node_id is None and msg_prompt_id == prompt_id:
                             # Execution finished
                             print(f"worker-comfyui - Execution finished for prompt {prompt_id}")
                             execution_done = True
@@ -1364,6 +1392,9 @@ def handler(job):
                                 calculate_and_report_progress()
                     elif message.get("type") == "progress":
                         data = message.get("data", {})
+                        msg_prompt_id = data.get("prompt_id")
+                        if msg_prompt_id is not None and msg_prompt_id != prompt_id:
+                            continue
                         value = data.get("value", 0)
                         max_val = data.get("max", 0)
                         node = data.get("node")
@@ -1401,9 +1432,20 @@ def handler(job):
                             )
                             errors.append(f"Workflow execution error: {error_details}")
                             break
+                    elif message.get("type") == "execution_interrupted":
+                        data = message.get("data", {})
+                        if data.get("prompt_id") == prompt_id:
+                            interrupt_details = f"Workflow execution interrupted at node {data.get('node_id')} ({data.get('node_type')})"
+                            print(f"worker-comfyui - {interrupt_details}")
+                            errors.append(interrupt_details)
+                            break
                 else:
                     continue
             except websocket.WebSocketTimeoutException:
+                if COMFY_EXECUTION_TIMEOUT_S > 0 and (time.monotonic() - execution_start) >= COMFY_EXECUTION_TIMEOUT_S:
+                    raise TimeoutError(
+                        f"ComfyUI execution timed out after {COMFY_EXECUTION_TIMEOUT_S:.0f}s for prompt {prompt_id}"
+                    )
                 print(f"worker-comfyui - Websocket receive timed out. Still waiting...")
                 continue
             except websocket.WebSocketConnectionClosedException as closed_err:
@@ -1419,6 +1461,14 @@ def handler(job):
                     print(
                         "worker-comfyui - Resuming message listening after successful reconnect."
                     )
+                    try:
+                        reconnect_history = get_history(prompt_id)
+                        if isinstance(reconnect_history, dict) and prompt_id in reconnect_history:
+                            print(f"worker-comfyui - Prompt {prompt_id} already finished while disconnected.")
+                            execution_done = True
+                            break
+                    except Exception as hist_err:
+                        print(f"worker-comfyui - Could not check history after reconnect: {hist_err}")
                     continue
                 except (
                     websocket.WebSocketConnectionClosedException
