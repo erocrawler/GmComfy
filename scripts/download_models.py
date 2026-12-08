@@ -373,6 +373,12 @@ MODELS = {
                 "size_gb": 1.04,
                 "sha256": "a0629cc32abe3ff7deb78ed7bca2bec1e8ff914b46302b78029e10613875c4e5",
             },
+            "codecopsd_minimax_h3_ref2va.safetensors": {
+                "url": "https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA/resolve/main/codecopsd_minimax_h3_ref2va.safetensors",
+                "path": "models/loras",
+                "size_gb": 2.44,
+                "sha256": "6836d3496613f806e2c3bd69b81e267c9f8741a0bb9ef24ad1ea3692ed1b79c8",
+            },
         },
 
         "vae": {
@@ -385,7 +391,22 @@ MODELS = {
                 "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
                 "path": "models/vae",
                 "size_gb": 0.605,
-            }
+            },
+            "minimax_h3_sol_vae_fp16.safetensors": {
+                "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_sol_vae_fp16.safetensors",
+                "path": "models/vae",
+                "size_gb": 3.35,
+                "sha256": "61eaab3d7ca1659f20bce4d02bbc5bd5e5af608c73328d30cda96c8dc4d033e0",
+            },
+        },
+
+        "vae_approx": {
+            "taeh3.safetensors": {
+                "url": "https://github.com/madebyollin/taehv/raw/main/safetensors/taeh3.safetensors",
+                "path": "models/vae_approx",
+                "size_gb": 0.022,
+                "sha256": "4fd022bfcab08772fe0536b17ea1a3bbb5625be11e397868d1c5d891863d4c13",
+            },
         },
 
         # Diffusion Models (UNPRUNED INT8 ConvRot — faster than FP8 with equivalent quality)
